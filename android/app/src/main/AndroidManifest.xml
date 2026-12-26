@@ -73,6 +73,11 @@
             android:foregroundServiceType="mediaProjection|microphone" />
 
         <service
+            android:name=".remote.RemoteTaskService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection|microphone" />
+
+        <service
             android:name=".service.SignInService"
             android:exported="false"
             android:foregroundServiceType="specialUse">

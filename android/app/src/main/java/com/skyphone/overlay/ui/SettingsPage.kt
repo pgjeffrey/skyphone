@@ -22,14 +22,15 @@ import com.skyphone.overlay.lsposed.LsposedIntegration
 import com.skyphone.overlay.marks.MarkWindow
 import com.skyphone.overlay.net.AuthManager
 import com.skyphone.overlay.net.SkydiveApi
+import com.skyphone.overlay.remote.RemoteTaskService
 import com.skyphone.overlay.service.OverlayService
 import java.text.NumberFormat
 
-private fun LinearLayout.section(title: String) {
+internal fun LinearLayout.section(title: String) {
     put(context.label(title, 15, context.muted).apply { gravity = Gravity.START }, 26)
 }
 
-private fun LinearLayout.row(title: String, value: String = "", open: () -> Unit) {
+internal fun LinearLayout.row(title: String, value: String = "", open: () -> Unit) {
     with(context) {
         put(stack(false).apply {
             action(radius = 12, click = open)
@@ -75,7 +76,7 @@ private fun MainActivity.replyTransparency() = stack().apply {
     put(View(context).apply { setBackgroundColor(edge) }, h = 1)
 }
 
-private fun LinearLayout.field(title: String, placeholder: String, initial: String = ""): EditText {
+internal fun LinearLayout.field(title: String, placeholder: String, initial: String = ""): EditText {
     section(title)
     return with(context) {
         EditText(this).apply {
@@ -97,6 +98,14 @@ private fun LinearLayout.field(title: String, placeholder: String, initial: Stri
     }
 }
 
+internal fun LinearLayout.header(title: String, back: () -> Unit) = with(context) {
+    put(stack(false).apply {
+        put(icon(Glyph.BACK, "返回", click = back), w = dp(48), h = dp(48))
+        put(label(title, 20, bold = true).apply { isAccessibilityHeading = true }, w = 0, weight = 1f)
+        put(View(context), w = dp(48), h = dp(48))
+    })
+}
+
 fun MainActivity.settingsPage(page: Page) = stack().apply {
     gravity = Gravity.TOP
     val title = when (page) {
@@ -107,11 +116,7 @@ fun MainActivity.settingsPage(page: Page) = stack().apply {
         Page.LOG -> "最近日志"
         else -> "设置"
     }
-    put(stack(false).apply {
-        put(icon(Glyph.BACK, "返回") { back() }, w = dp(48), h = dp(48))
-        put(label(title, 20, bold = true).apply { isAccessibilityHeading = true }, w = 0, weight = 1f)
-        put(View(context), w = dp(48), h = dp(48))
-    })
+    header(title) { back() }
     val accountLabel = when (account) {
         Account.MISSING -> "未登录"
         Account.EXPIRED -> "已过期"
@@ -125,6 +130,7 @@ fun MainActivity.settingsPage(page: Page) = stack().apply {
                 show(Page.HOME)
                 if (!OverlayService.status.active) beginVoice()
             }
+            row("远程任务", if (RemoteTaskService.state.value.active) "运行中" else "") { show(Page.REMOTE) }
             row("Root 模式", when {
                 checkingRoot -> "验证中…"
                 rootMode -> "已开启"

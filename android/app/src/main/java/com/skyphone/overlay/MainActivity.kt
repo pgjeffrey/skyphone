@@ -26,18 +26,24 @@ import com.skyphone.overlay.net.AuthManager
 import com.skyphone.overlay.net.FastestAccess
 import com.skyphone.overlay.net.RefreshOutcome
 import com.skyphone.overlay.net.SignIn
+import com.skyphone.overlay.remote.RemoteTaskService
 import com.skyphone.overlay.service.OverlayService
 import com.skyphone.overlay.ui.*
 import com.skyphone.overlay.webrtc.SkydiveRtcClient
 import kotlinx.coroutines.*
 
-enum class Page { HOME, GUIDE, SETTINGS, ACCOUNT, NETWORK, TOOLS, LOG, MARKS }
+enum class Page { HOME, GUIDE, SETTINGS, ACCOUNT, NETWORK, TOOLS, LOG, MARKS, REMOTE }
 
 class MainActivity : Activity() {
     companion object {
         private const val MIC = 204
         private const val CAPTURE = 201
         private const val NOTIFY = 203
+        private const val REMOTE_CAPTURE = 205
+        private const val REMOTE_PERMISSIONS = 206
+        const val ACTION_REMOTE = "com.skyphone.overlay.SHOW_REMOTE"
+        /** Open on the remote page instead of starting a ChatGPT session. */
+        const val REMOTE_FIRST = "remote_first"
     }
 
     val prefs by lazy { getSharedPreferences("skyphone_prefs", MODE_PRIVATE) }
@@ -60,6 +66,7 @@ class MainActivity : Activity() {
     private var promptAt = 0L
     private var launchPending = false
     private var grant: Intent? = null
+    private var remoteGrant: Intent? = null
     private var resumingVoice = false
     private var rendered: Step? = null
     private var resumed = false
@@ -106,6 +113,11 @@ class MainActivity : Activity() {
             }
         }
         scope.launch {
+            RemoteTaskService.state.collect {
+                if (resumed && page == Page.REMOTE) show(Page.REMOTE)
+            }
+        }
+        scope.launch {
             LsposedIntegration.service.collect {
                 if (resumed && rootMode && page == Page.SETTINGS) show(Page.SETTINGS)
             }
@@ -138,6 +150,12 @@ class MainActivity : Activity() {
             signIn.expirePending()
             refreshAccount()
             show(if (!signIn.waiting && !signIn.exchanging && account == Account.READY) Page.HOME else Page.ACCOUNT)
+            return
+        }
+        val launched = intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)
+        if (intent.action == ACTION_REMOTE || launched && !status.active && !capturing && waiting == null &&
+            (RemoteTaskService.state.value.active || prefs.getBoolean(REMOTE_FIRST, false))) {
+            show(Page.REMOTE)
             return
         }
         if (status.active || intent.action == Intent.ACTION_VIEW) {
@@ -217,7 +235,7 @@ class MainActivity : Activity() {
         signIn.expirePending()
         refreshAccount()
         if (page == Page.HOME && (signIn.waiting || signIn.exchanging)) show(Page.ACCOUNT)
-        else if (page == Page.SETTINGS || page == Page.MARKS || page == Page.ACCOUNT ||
+        else if (page == Page.SETTINGS || page == Page.REMOTE || page == Page.MARKS || page == Page.ACCOUNT ||
             (page == Page.HOME && status.active)) show(page)
         maybeRefreshAccount()
         frame.removeCallbacks(refresh)
@@ -226,6 +244,10 @@ class MainActivity : Activity() {
 
     override fun onPostResume() {
         super.onPostResume()
+        remoteGrant?.let {
+            remoteGrant = null
+            runCatching { RemoteTaskService.start(this, it) }.onFailure { toast("无法启动远程任务，请检查权限后重试") }
+        }
         if (page != Page.HOME || status.active) {
             launchPending = false
             resumingVoice = false
@@ -295,6 +317,7 @@ class MainActivity : Activity() {
                 moveTaskToBack(true)
             }
             Page.SETTINGS -> show(Page.HOME)
+            Page.REMOTE -> show(if (account == Account.READY) Page.SETTINGS else Page.HOME)
             Page.LOG -> show(Page.TOOLS)
             Page.ACCOUNT -> {
                 if (signIn.waiting || signIn.exchanging) signIn.cancel()
@@ -321,7 +344,9 @@ class MainActivity : Activity() {
         page = target
         frame.removeCallbacks(refresh)
         if (resumed && page == Page.HOME) frame.postDelayed(refresh, 500)
-        if (page in setOf(Page.NETWORK, Page.LOG, Page.ACCOUNT)) {
+        // While remote tasks run, a secure page would be black to the model. The pairing code is not shown then.
+        if (page in setOf(Page.NETWORK, Page.LOG, Page.ACCOUNT) ||
+            page == Page.REMOTE && !RemoteTaskService.state.value.active) {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val content = when (target) {
@@ -331,6 +356,7 @@ class MainActivity : Activity() {
                 finishGuide()
                 beginVoice()
             }, ::finishGuide)
+            Page.REMOTE -> remotePage()
             else -> settingsPage(target)
         }
         val margin = if (resources.configuration.screenWidthDp < 360) 16 else 24
@@ -430,6 +456,9 @@ class MainActivity : Activity() {
                     if (status.active) OverlayService.instance?.stopSession("user_stop")
                 } else if (current == step() && !capturing) beginVoice()
             }.apply { isEnabled = !capturing && !checking && !refreshing && !checkingRoot }, 16)
+            if (account != Account.READY && !status.active) {
+                put(button("不用 ChatGPT，使用远程任务") { show(Page.REMOTE) }, 12)
+            }
         }
         if (wide) {
             put(stack(false).apply {
@@ -486,6 +515,11 @@ class MainActivity : Activity() {
 
     fun beginVoice() {
         if (checkingRoot) return
+        if (RemoteTaskService.state.value.active) {
+            toast("请先停止远程任务")
+            return show(Page.REMOTE)
+        }
+        prefs.edit { putBoolean(REMOTE_FIRST, false) }
         accessDeadline = 0
         opened = SystemClock.elapsedRealtime()
         permissionTime = 0
@@ -520,6 +554,35 @@ class MainActivity : Activity() {
             } else return
         }
         proceed(step())
+    }
+
+    @Suppress("DEPRECATION")
+    fun beginRemote() {
+        val wanted = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
+        when {
+            status.active -> toast("请先停止语音会话")
+            !hasMic() && prefs.getBoolean("remote_mic_asked", false) &&
+                !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO) -> {
+                toast("请在权限中允许使用麦克风")
+                open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
+            }
+            !hasMic() -> {
+                prefs.edit { putBoolean("remote_mic_asked", true) }
+                requestPermissions(wanted, REMOTE_PERMISSIONS)
+            }
+            SkyAccessibilityService.instance == null -> {
+                toast("请在无障碍设置中开启 Skyphone")
+                open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            else -> {
+                val manager = getSystemService(MediaProjectionManager::class.java)
+                runCatching {
+                    startActivityForResult(if (Build.VERSION.SDK_INT >= 34) {
+                        manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                    } else manager.createScreenCaptureIntent(), REMOTE_CAPTURE)
+                }.onFailure { toast("无法打开屏幕共享授权") }
+            }
+        }
     }
 
     private fun prompt(step: Step) {
@@ -574,6 +637,7 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REMOTE_PERMISSIONS && hasMic()) return beginRemote()
         if ((requestCode != MIC && requestCode != NOTIFY) || waiting == null) return
         endPrompt()
         if (requestCode == MIC && !hasMic()) toast("未开启麦克风，可在首页重新授权")
@@ -644,6 +708,7 @@ class MainActivity : Activity() {
     @Deprecated("Activity result API")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REMOTE_CAPTURE && resultCode == RESULT_OK) remoteGrant = data
         if (requestCode == CAPTURE && capturing) {
             endPrompt()
             capturing = false

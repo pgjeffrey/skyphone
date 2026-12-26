@@ -116,6 +116,18 @@ class SkyAccessibilityService : AccessibilityService(), InputBackend {
         }
     }
 
+    /** See [aim]. Falls back to the plain point when the screen content cannot be read. */
+    fun aimAt(x: Float, y: Float, target: String): Aim = runCatching {
+        val root = rootInActiveWindow ?: return Aim(x, y, null)
+        val collected = ArrayList<Pair<UiCandidate, AccessibilityNodeInfo>>()
+        try {
+            collectCandidates(root, collected)
+            aim(collected.map { it.first }, x, y, target, reach = 24 * resources.displayMetrics.density)
+        } finally {
+            for ((_, node) in collected) recycle(node)
+        }
+    }.getOrDefault(Aim(x, y, null))
+
     private fun collectCandidates(
         node: AccessibilityNodeInfo,
         out: MutableList<Pair<UiCandidate, AccessibilityNodeInfo>>,
@@ -126,7 +138,7 @@ class SkyAccessibilityService : AccessibilityService(), InputBackend {
         val text = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
         val viewId = node.viewIdResourceName?.trim().orEmpty()
-        if (!rect.isEmpty && (node.isClickable || text.isNotEmpty() || desc.isNotEmpty() || viewId.isNotEmpty())) {
+        if (!rect.isEmpty && (node.isClickable || node.isCheckable || text.isNotEmpty() || desc.isNotEmpty() || viewId.isNotEmpty())) {
             val candidate = UiCandidate(
                 text = text,
                 contentDesc = desc,
@@ -134,6 +146,7 @@ class SkyAccessibilityService : AccessibilityService(), InputBackend {
                 clickable = node.isClickable,
                 enabled = node.isEnabled,
                 bounds = ScreenBounds(rect.left, rect.top, rect.right, rect.bottom),
+                checked = @Suppress("DEPRECATION") if (node.isCheckable) node.isChecked else null,
             )
             @Suppress("DEPRECATION")
             out.add(candidate to AccessibilityNodeInfo.obtain(node))
