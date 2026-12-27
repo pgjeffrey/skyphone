@@ -156,10 +156,14 @@ class Hub:
 
     async def wait(self, task_id: str, seconds: float) -> dict:
         task = self.tasks[task_id]
-        try:
-            async with asyncio.timeout(seconds), self.changed:
+
+        async def finished() -> None:
+            async with self.changed:
                 await self.changed.wait_for(lambda: task["status"] in FINAL)
-        except TimeoutError:
+
+        try:
+            await asyncio.wait_for(finished(), seconds)
+        except asyncio.TimeoutError:  # not the built-in one before Python 3.11
             pass
         return task
 
@@ -223,7 +227,7 @@ def qwen_handshake(key: str, workspace: str, region: str):
                 async with http.post(url, params={"model": MODEL}, data=sdp.encode(), headers={
                         "Content-Type": "application/sdp", "Authorization": f"Bearer {key}"}) as r:
                     body = await r.text()
-        except (ClientError, TimeoutError) as e:
+        except (ClientError, asyncio.TimeoutError) as e:
             raise Refused(502, "model_unreachable", f"cannot reach the model service ({type(e).__name__})") from None
         if r.status >= 300 or not body.startswith("v=0"):
             detail = body[:200].replace(key, "***").replace(workspace, "***")
@@ -262,7 +266,7 @@ def make_app(hub: Hub, phone_token: str, api_token: str) -> web.Application:
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
                     await hub.on_message(ws, json.loads(msg.data))
-        except (ValueError, TypeError, AttributeError, TimeoutError, ConnectionError) as e:
+        except (ValueError, TypeError, AttributeError, asyncio.TimeoutError, ConnectionError) as e:
             LOG.warning("phone connection closed: %s", type(e).__name__)
         finally:
             hub.detach(ws)

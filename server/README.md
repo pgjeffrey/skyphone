@@ -14,7 +14,30 @@
 
 ## 1. 启动后台
 
-需要一台手机能访问到的服务器、Python 3.11 以上和 `openssl`。在防火墙和云安全组放行 TCP 8443。
+需要一台手机能访问到的服务器。在云安全组放行 TCP 8443。
+
+### 一键安装（Ubuntu 22.04 以上、Debian 12 以上）
+
+把 `203.0.113.7` 换成服务器的公网 IP：
+
+```bash
+git clone --depth 1 -b feat/remote-tasks https://github.com/pgjeffrey/skyphone
+sudo bash skyphone/server/install.sh 203.0.113.7
+```
+
+按提示输入千问的 key 和业务空间 ID，完成后显示配对码。后台会开机自启。再次执行同一条命令就是升级，配对码不变。
+
+```bash
+sudo skyphone-task --status            # 手机是否在线
+sudo skyphone-task "打开系统设置"       # 发送任务并等待结果
+sudo journalctl -u skyphone -f         # 查看日志
+```
+
+令牌和证书在 `/var/lib/skyphone/`，千问凭据在 `/etc/skyphone.env`。
+
+### 手动启动
+
+需要 Python 3.10 以上和 `openssl`。
 
 ```bash
 cd server
@@ -49,6 +72,8 @@ venv/bin/python skyphone_server.py --public-host 203.0.113.7          # 启动
 无障碍开关是灰色时：系统设置 → 应用 → Skyphone → 右上角菜单 → 允许受限制的设置。
 
 ## 3. 发送任务
+
+下面是手动启动时的路径。一键安装时把 `~/.skyphone-server` 换成 `/var/lib/skyphone`，并用 root 执行。
 
 ```bash
 API=$(python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.skyphone-server/tokens.json')))['api'])")

@@ -14,17 +14,36 @@ concurrency:
 
 jobs:
   server:
-    name: Backend tests
-    runs-on: ubuntu-latest
+    name: Backend tests & install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, python: "3.10" }
+          - { os: ubuntu-24.04, python: "3.12" }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - run: pip install -r server/requirements.txt
       - run: python -m unittest discover -s server
+      - name: Install like on a real server, twice
+        run: |
+          printf 'sk-placeholder\nws-placeholder\n' | sudo bash server/install.sh 127.0.0.1 | tee first.txt
+          sudo bash server/install.sh 127.0.0.1 < /dev/null | tee second.txt
+          grep -o 'skyphone1\.[A-Za-z0-9_-]*' first.txt > a; grep -o 'skyphone1\.[A-Za-z0-9_-]*' second.txt > b
+          test -s a && cmp a b
+          systemctl is-active skyphone
+          test "$(sudo stat -c '%a %U' /etc/skyphone.env)" = "600 root"
+          ps -o user= -C python | grep -q skyphone || ps aux | grep '[s]kyphone_server' | grep '^skyphone'
+          sudo skyphone-task --status | grep '手机不在线'
+          if sudo skyphone-task 打开设置; then exit 1; fi
+      - if: failure()
+        run: sudo journalctl -u skyphone --no-pager | tail -50
 
   apk:
     name: Android tests & debug APK
