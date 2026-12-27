@@ -2,6 +2,7 @@ package com.skyphone.overlay.remote
 
 import android.content.Context
 import android.media.MediaRecorder
+import android.os.SystemClock
 import com.skyphone.overlay.OverlayLog
 import com.skyphone.overlay.webrtc.SkydiveRtcClient
 import kotlinx.coroutines.CompletableDeferred
@@ -25,6 +26,7 @@ import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStats
 import org.webrtc.RtpParameters
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
@@ -78,6 +80,10 @@ class QwenRtc(context: Context) {
         try {
             session.open(handshake)
             return session
+        } catch (e: ModelLost) {
+            val details = session.diagnose()
+            session.close()
+            throw ModelLost(e.message + details)
         } catch (e: Throwable) {
             session.close()
             throw e
@@ -107,6 +113,39 @@ class QwenRtc(context: Context) {
         private var silence: Job? = null
         @Volatile private var eventChannel: DataChannel? = null
         @Volatile private var closed = false
+        private val opened = SystemClock.elapsedRealtime()
+        private val trail = ArrayDeque<String>()
+        private var server = "?"
+
+        private fun mark(what: String) = synchronized(trail) {
+            trail += "%.1f %s".format(java.util.Locale.ROOT, (SystemClock.elapsedRealtime() - opened) / 1000f, what)
+            while (trail.size > 12) trail.removeFirst()
+        }
+
+        private suspend fun stats(): List<RTCStats> {
+            val peer = pc ?: return emptyList()
+            if (closed) return emptyList()
+            val result = CompletableDeferred<List<RTCStats>>()
+            peer.getStats { result.complete(it.statsMap.values.toList()) }
+            return withTimeoutOrNull(2_000) { result.await() }.orEmpty()
+        }
+
+        private fun List<RTCStats>.of(type: String, kind: String? = null) =
+            filter { it.type == type && (kind == null || it.members["kind"] == kind) }
+
+        override suspend fun diagnose(): String {
+            val all = stats()
+            fun RTCStats.pick(vararg names: String) = names.joinToString(" ") { "$it=${members[it]}" }
+            val parts = listOf("server=$server") +
+                all.of("outbound-rtp", "video").map { "video " + it.pick("encoderImplementation", "frameWidth", "frameHeight",
+                    "framesEncoded", "keyFramesEncoded", "framesSent", "bytesSent", "nackCount", "pliCount", "firCount") } +
+                all.of("remote-inbound-rtp").map { it.pick("kind", "packetsLost", "roundTripTime") } +
+                all.of("outbound-rtp", "audio").map { "audio " + it.pick("packetsSent") } +
+                all.of("candidate-pair").filter { it.members["nominated"] == true }
+                    .map { it.pick("currentRoundTripTime", "availableOutgoingBitrate") } +
+                ("events " + synchronized(trail) { trail.joinToString(", ") })
+            return parts.joinToString("; ", " [", "]").also { OverlayLog.w("Model session:$it") }
+        }
 
         suspend fun open(handshake: suspend (String) -> String) {
             val config = PeerConnection.RTCConfiguration(emptyList()).apply {
@@ -116,7 +155,7 @@ class QwenRtc(context: Context) {
             val peer = factory.createPeerConnection(config, observer()) ?: throw ModelLost("no peer connection")
             pc = peer
             // The first picture is a full one, and the default start is too slow to deliver it in time.
-            peer.setBitrate(600_000, 1_500_000, 2_500_000)
+            peer.setBitrate(300_000, 1_500_000, 2_500_000)
             peer.setAudioPlayout(false)
             peer.setAudioRecording(true)
             peer.addTrack(audioTrack, listOf("phone"))
@@ -127,6 +166,8 @@ class QwenRtc(context: Context) {
             peer.setLocalDescription(peer.offer())
             withTimeoutOrNull(5_000) { gathered.await() }
             val answer = handshake(peer.localDescription?.description ?: throw ModelLost("no local description"))
+            server = Regex("candidate:\\S+ \\d \\S+ \\d+ (\\S+ \\d+)").find(answer)?.groupValues?.get(1) ?: "?"
+            mark("answer")
             peer.setRemoteDescription(SessionDescription(SessionDescription.Type.ANSWER, answer))
             withTimeoutOrNull(15_000) { connected.await() } ?: throw ModelLost("media connection timed out")
 
@@ -134,14 +175,21 @@ class QwenRtc(context: Context) {
                 sender.parameters = sender.parameters.apply {
                     degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
                     encodings.firstOrNull()?.apply {
-                        minBitrateBps = 600_000
+                        minBitrateBps = 300_000
                         maxBitrateBps = 2_500_000
                     }
                 }
             }
             silence = scope.launch {
-                delay(500)
+                // Recorders take different times to start. Video sent before the first audio is refused.
+                withTimeoutOrNull(4_000) {
+                    while (stats().of("outbound-rtp", "audio").none { (it.members["packetsSent"] as? Number ?: 0).toLong() >= 10 }) {
+                        delay(100)
+                    }
+                } ?: mark("no audio sent")
+                delay(200)
                 setStreaming(true)
+                mark("video on")
                 delay(1_000)
                 if (!closed) peer.setAudioRecording(false)
             }
@@ -191,6 +239,7 @@ class QwenRtc(context: Context) {
                 val bytes = ByteArray(buffer.data.remaining()).also { buffer.data.get(it) }
                 val event = runCatching { JSONObject(String(bytes)) }.getOrNull() ?: return
                 eventChannel = channel
+                event.optString("type").let { if (!it.endsWith(".delta")) mark(it.removePrefix("conversation.")) }
                 events.trySend(event)
             }
         })
@@ -202,6 +251,7 @@ class QwenRtc(context: Context) {
 
             override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
                 OverlayLog.i("Remote model connection: $state")
+                mark(state.name)
                 when (state) {
                     PeerConnection.PeerConnectionState.CONNECTED -> connected.complete(Unit)
                     PeerConnection.PeerConnectionState.FAILED, PeerConnection.PeerConnectionState.CLOSED -> lost()

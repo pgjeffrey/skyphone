@@ -10,6 +10,9 @@ interface ModelSession {
     fun send(event: JSONObject)
     suspend fun receive(): JSONObject
     fun close()
+
+    /** Media numbers for the error message, so that a failure on someone's phone can be understood from here. */
+    suspend fun diagnose(): String = ""
 }
 
 class ModelLost(message: String) : Exception(message)
@@ -33,25 +36,32 @@ class TaskEngine(
     private val pause: suspend (Long) -> Unit = { delay(it) },
     private val replyTimeoutMs: Long = 20_000,
 ) {
-    private class Reply(val text: String, val calls: List<Pair<String, String>>, val inputTokens: Int)
+    private class Reply(val text: String, val calls: List<Pair<String, String>>, val inputTokens: Int, val videoTokens: Int)
 
     private val done = ArrayList<String>()
     private var session: ModelSession? = null
+    private var videoSeen = 0
 
     suspend fun run(task: String, maxSteps: Int): TaskResult {
         try {
             var steps = 0
-            var lost = 0
+            val lost = ArrayList<String>()
             var wordy = 0
             var checked = false
             while (steps < maxSteps) {
                 val reply = try {
                     val model = session ?: open(task).also { session = it }
-                    ask(model).also { lost = 0 }
+                    ask(model).also {
+                        // Without new video it still answers, and makes up what is on the screen.
+                        if (it.videoTokens <= videoSeen) throw ModelLost("no new video at the model")
+                        videoSeen = it.videoTokens
+                        lost.clear()
+                    }
                 } catch (e: ModelLost) {
+                    lost += e.message.orEmpty() + session?.diagnose().orEmpty()
                     drop()
-                    if (++lost >= MAX_LOST) return TaskResult.failed("model_unavailable: ${e.message}")
-                    pause(1_000L * lost)
+                    if (lost.size >= MAX_LOST) return TaskResult.failed("model_unavailable: " + lost.joinToString(" || "))
+                    pause(1_000L * lost.size)
                     continue
                 }
                 if (reply.calls.isEmpty()) {
@@ -126,6 +136,7 @@ class TaskEngine(
 
     private suspend fun open(task: String): ModelSession {
         val model = connect()
+        videoSeen = 0
         try {
             await(model, "session.created")
             model.send(JSONObject().put("type", "session.update").put("session", JSONObject()
@@ -140,6 +151,10 @@ class TaskEngine(
                     "\n请看最新画面，从现在的状态继续，不要重复已完成的步骤。"
             say(model, "任务：$task\n$record")
             return model
+        } catch (e: ModelLost) {
+            val details = model.diagnose()
+            model.close()
+            throw ModelLost(e.message + details)
         } catch (e: Throwable) {
             model.close()
             throw e
@@ -179,7 +194,9 @@ class TaskEngine(
                         if (response.optString("status", "completed") != "completed") {
                             throw ModelLost("reply ${response.optString("status")}")
                         }
-                        return@withTimeoutOrNull Reply(text, calls, response.optJSONObject("usage")?.optInt("input_tokens") ?: 0)
+                        val usage = response.optJSONObject("usage")
+                        return@withTimeoutOrNull Reply(text, calls, usage?.optInt("input_tokens") ?: 0,
+                            usage?.optJSONObject("input_tokens_details")?.optInt("video_tokens") ?: 0)
                     }
                 }
             }

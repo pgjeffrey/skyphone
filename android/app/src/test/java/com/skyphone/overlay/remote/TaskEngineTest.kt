@@ -32,19 +32,23 @@ class TaskEngineTest {
         override fun close() {
             closed = true
         }
+
+        override suspend fun diagnose() = " [numbers]"
     }
 
     private val log = ArrayList<JSONObject>()
     private val replies = ArrayDeque<List<JSONObject>?>()
     private val models = ArrayList<FakeModel>()
+    private var video = 0
     private val performed = ArrayList<PhoneCall>()
 
-    private fun reply(vararg calls: Pair<String, String>, tokens: Int = 500): List<JSONObject> =
+    private fun reply(vararg calls: Pair<String, String>, tokens: Int = 500, blind: Boolean = false): List<JSONObject> =
         calls.mapIndexed { i, (name, arguments) ->
             JSONObject().put("type", "response.function_call_arguments.done")
                 .put("call_id", "c$i").put("name", name).put("arguments", arguments)
         } + JSONObject().put("type", "response.done").put("response", JSONObject().put("status", "completed")
-            .put("usage", JSONObject().put("input_tokens", tokens)))
+            .put("usage", JSONObject().put("input_tokens", tokens)
+                .put("input_tokens_details", JSONObject().put("video_tokens", if (blind) 0 else ++video * 72))))
 
     private val tap = "tap" to """{"point":[1,2],"target":"设置"}"""
     private val done = "finish" to """{"success":true,"answer":"好了"}"""
@@ -132,6 +136,15 @@ class TaskEngineTest {
         replies += listOf(null, null, null)
         assertTrue(engine().run("x", 10).error!!.startsWith("model_unavailable"))
         assertEquals(3, models.size)
+    }
+
+    @Test
+    fun neverActsOnAnAnswerGivenWithoutVideo() = runBlocking {
+        replies += List(3) { reply(tap, blind = true) }
+        val error = engine().run("x", 10).error!!
+        assertTrue(error.contains("no new video"))
+        assertTrue(error.contains("[numbers]"))
+        assertTrue(performed.isEmpty())
     }
 
     @Test
